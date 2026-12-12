@@ -12,6 +12,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/interactive"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
@@ -31,10 +32,11 @@ type OpenVPN struct {
 	resolver  resolver.Resolver
 	dns       []dns.NameServer
 
-	runCtx    context.Context
-	runCancel context.CancelFunc
-	runLock   *semaphore.Weighted
-	running   bool
+	runCtx     context.Context
+	runCancel  context.CancelFunc
+	runLock    *semaphore.Weighted
+	running    bool
+	retryAfter time.Time
 }
 
 type OpenVPNOption struct {
@@ -282,7 +284,17 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		return nil, nil, o.runCtx.Err()
 	}
 
-	if o.option.HandshakeTimeout > 0 {
+	if time.Now().Before(o.retryAfter) {
+		return nil, nil, errors.New("openvpn login paused after unsuccessful authentication")
+	}
+
+	// Keep a single in-flight login alive across short-lived browser
+	// requests. Close cancels runCtx, including an outstanding prompt.
+	timeout := time.Duration(o.option.HandshakeTimeout) * time.Second
+	if timeout == 0 && o.config.Username != "" && interactive.Default.Ready() {
+		timeout = 150 * time.Second
+	}
+	if timeout > 0 {
 		type runResult struct {
 			tunDevice ipStack
 			resolver  resolver.Resolver
@@ -294,8 +306,7 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		go func() {
 			defer o.runLock.Release(1)
 
-			handshakeTimeout := time.Duration(o.option.HandshakeTimeout) * time.Second
-			handshakeCtx, handshakeCancel := context.WithTimeout(o.runCtx, handshakeTimeout)
+			handshakeCtx, handshakeCancel := context.WithTimeout(o.runCtx, timeout)
 			defer handshakeCancel()
 
 			tunDevice, r, err := o.startLocked(handshakeCtx)
@@ -314,19 +325,47 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 }
 
 func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.Resolver, error) {
-	packetIO, err := o.openPacketIO(handshakeCtx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("connect OpenVPN server: %w", err)
+	handshakeCtx, cancel := context.WithCancel(handshakeCtx)
+	defer cancel()
+	var session *interactive.Session
+	var prompt ovpn.ChallengeHandler
+	if interactive.Default.Ready() {
+		prompt = func(ctx context.Context, request ovpn.ChallengeRequest) (string, error) {
+			var err error
+			session, err = interactive.Default.Open(ctx, interactive.Challenge{
+				Protocol: "openvpn", Method: request.Method, Node: request.Node, Server: request.Server, Prompt: request.Prompt,
+			}, cancel)
+			if err != nil {
+				return "", ovpn.ErrChallengeUnavailable
+			}
+			return session.Wait(ctx)
+		}
 	}
-	client, err := ovpn.NewClient(o.config, packetIO)
+	log.Debugln("[OpenVPN] starting handshake")
+	client, push, err := ovpn.Dial(handshakeCtx, o.config, o.Name(), prompt, o.openPacketIO)
+	if session != nil {
+		session.Finish(err)
+	}
 	if err != nil {
-		_ = packetIO.Close()
+		// The original dialer may have timed out before the shared
+		// handshake ended. Report the class only, never the raw error.
+		reason := "connection or protocol"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+			reason = "timeout"
+		case errors.Is(err, ovpn.ErrChallengeCanceled), errors.Is(err, context.Canceled):
+			reason = "canceled"
+		case errors.Is(err, ovpn.ErrChallengeUnavailable):
+			reason = "prompt unavailable"
+		case ovpn.IsAuthenticationError(err):
+			reason = "authentication"
+		}
+		log.Debugln("[OpenVPN] handshake stopped: %s", reason)
+		if o.config.Username != "" && (ovpn.IsAuthenticationError(err) || errors.Is(err, context.DeadlineExceeded)) {
+			// Coalesce retries from requests that queued behind this login.
+			o.retryAfter = time.Now().Add(30 * time.Second)
+		}
 		return nil, nil, err
-	}
-	push, err := client.Handshake(handshakeCtx)
-	if err != nil {
-		_ = client.Close()
-		return nil, nil, fmt.Errorf("make OpenVPN handshake: %w", err)
 	}
 	log.Debugln("[OpenVPN](%s) handshake complete: prefixes=%v routes=%v peer-id=%d dns=%v redirect=%t block-ipv6=%t", o.name, push.Prefixes, push.Routes, push.PeerID, push.DNS, push.Redirect, push.BlockIPv6)
 

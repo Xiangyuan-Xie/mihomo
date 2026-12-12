@@ -19,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/generator"
 	"github.com/metacubex/mihomo/component/geodata"
+	"github.com/metacubex/mihomo/component/interactive"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -120,6 +121,7 @@ func main() {
 			fmt.Printf("Use tags: %s\n", strings.Join(tags, ", "))
 		}
 
+		fmt.Println("Interactive-Auth: 1")
 		return
 	}
 
@@ -190,6 +192,18 @@ func main() {
 		return
 	}
 
+	if os.Getenv("MIHOMO_INTERACTIVE_AUTH") == "1" {
+		if configFile == "-" {
+			log.Fatalln("Interactive auth requires exclusive stdin")
+			return
+		}
+		stop, err := interactive.Default.Serve(os.Stdin)
+		if err != nil {
+			log.Fatalln("Cannot initialize private authentication channel")
+			return
+		}
+		defer stop()
+	}
 	var options []hub.Option
 	if externalUI != "" {
 		options = append(options, hub.WithExternalUI(externalUI))
