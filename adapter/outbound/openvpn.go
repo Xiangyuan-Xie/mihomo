@@ -264,7 +264,14 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		cancel()
 	}()
 
-	if err := o.runLock.Acquire(runCtx, 1); err != nil {
+	// A URL test must never start a password login, even before the server
+	// sends a challenge: the first handshake may already dispatch an SMS.
+	testingLogin := contextutils.IsURLTest(ctx) && o.config.Username != ""
+	if testingLogin {
+		if !o.runLock.TryAcquire(1) {
+			return nil, nil, contextutils.ErrTestRequiresLogin
+		}
+	} else if err := o.runLock.Acquire(runCtx, 1); err != nil {
 		return nil, nil, err
 	}
 	releaseRunLock := true
@@ -284,6 +291,9 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		return nil, nil, o.runCtx.Err()
 	}
 
+	if testingLogin {
+		return nil, nil, contextutils.ErrTestRequiresLogin
+	}
 	if time.Now().Before(o.retryAfter) {
 		return nil, nil, errors.New("openvpn login paused after unsuccessful authentication")
 	}
