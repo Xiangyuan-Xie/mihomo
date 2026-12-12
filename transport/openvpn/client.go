@@ -33,8 +33,9 @@ const (
 )
 
 type Client struct {
-	config *ClientConfig
-	mux    *PacketMux
+	config    *ClientConfig
+	challenge *challengeExchange
+	mux       *PacketMux
 
 	control *ControlChannel
 	// controlConn is the net.Conn adapter wrapping the control channel.
@@ -286,12 +287,20 @@ func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
 		primaryCipher = normalizeCipher(c.config.DataCiphers[0])
 	}
 
+	peer := c.config.PeerInfo
+	if c.challenge != nil && c.challenge.handler != nil {
+		peer = interactivePeerInfo(peer)
+	}
 	clientRecord, err := NewClientKeyMethod2Record(
 		InstallScriptOptionsString(c.config.Proto, primaryCipher, c.config.Auth, c.config.CompLZO),
-		InstallScriptPeerInfo(primaryCipher, c.config.DataCiphers, c.config.CompLZO, c.config.PeerInfo),
+		InstallScriptPeerInfo(primaryCipher, c.config.DataCiphers, c.config.CompLZO, peer),
 		c.authUser,
 		c.authPass,
 	)
+	if c.push == nil && c.challenge != nil && c.challenge.answered {
+		// Never reuse a one-shot CRV1 answer for a later key exchange.
+		c.authUser, c.authPass = strings.TrimSpace(c.config.Username), c.config.Password
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +308,9 @@ func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := c.tlsConn.Load().Write(clientBytes); err != nil {
+	_, err = c.tlsConn.Load().Write(clientBytes)
+	wipeBytes(clientBytes)
+	if err != nil {
 		return nil, fmt.Errorf("write key method 2 client record: %w", err)
 	}
 	serverRecord, err := c.readServerKeyMethod(ctx)
@@ -1262,13 +1273,22 @@ func (c *Client) readPushReplyFrom(ctx context.Context, conn pushReadConn) (*Pus
 			return reply, nil
 		}
 		if reply != nil {
+			c.applyAuthPendingTimeout(reply)
+		}
+		answered, err := c.handleTextChallenge(ctx, buf)
+		if err != nil {
+			return nil, err
+		}
+		if answered && reply == nil {
+			buf = append([]byte(nil), rest...)
+		}
+		if reply != nil {
 			// Intermediate continuation segment(s) or AUTH_PENDING seen but
 			// the final PUSH_REPLY segment has not arrived: accumulate and
 			// keep reading. During rekey this deadline reaches the retiring
 			// key's transition expiry instead of the initial 30-second bound.
 			buf = append([]byte(nil), rest...)
 			c.pushPending = mergePushReply(c.pushPending, reply)
-			c.applyAuthPendingTimeout(reply)
 			if reply.PushContinuation == 2 && continuationDeadline.IsZero() {
 				continuationDeadline = c.rekeyWaitDeadline(time.Now())
 			}
@@ -1462,6 +1482,9 @@ func authFailedMsg(buf []byte) bool {
 func authFailedError(buf []byte) error {
 	msgs, _ := splitControlMessages(buf)
 	for _, m := range msgs {
+		if payload, ok := bytes.CutPrefix(m, []byte("AUTH_FAILED,CRV1:")); ok {
+			return parseDynamicChallenge(string(payload))
+		}
 		if bytes.HasPrefix(m, []byte("AUTH_FAILED")) {
 			return fmt.Errorf("%w: %s", errAuthFailed, strings.TrimSpace(string(m)))
 		}
