@@ -44,7 +44,11 @@ func (b *Broker) handler(key string) http.Handler {
 		const prefix = "/auth/challenges/"
 		switch {
 		case r.Method == "GET" && path == "/auth/events":
-			b.stream(w, r.Context())
+			b.stream(w, r.Context(), r.Header.Get("X-Interactive-Auth") == "2")
+			return
+		case r.Method == "GET" && path == "/auth/capabilities":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"version":2,"kinds":["credentials","text","select","confirm","browser"]}`)
 			return
 		case r.Method == "GET" && path == "/auth/challenges":
 			w.Header().Set("Content-Type", "application/json")
@@ -52,21 +56,21 @@ func (b *Broker) handler(key string) http.Handler {
 			return
 		case strings.HasPrefix(path, prefix):
 			id := strings.TrimPrefix(path, prefix)
-			answer := ""
+			var answer Response
 			if r.Method == "POST" && strings.HasSuffix(id, "/response") {
 				id = strings.TrimSuffix(id, "/response")
-				var v struct{ Response string }
+				var v Response
 				data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 				if err != nil || json.Unmarshal(data, &v) != nil || len(v.Response) == 0 || len(v.Response) > 512 || strings.ContainsAny(v.Response, "\r\n\x00") {
 					w.WriteHeader(400)
 					return
 				}
-				answer = v.Response
+				answer = v
 			} else if r.Method != "DELETE" {
 				w.WriteHeader(405)
 				return
 			}
-			if !b.resolve(id, answer) {
+			if !b.respond(id, answer) {
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -77,7 +81,7 @@ func (b *Broker) handler(key string) http.Handler {
 	})
 }
 
-func (b *Broker) stream(w http.ResponseWriter, ctx context.Context) {
+func (b *Broker) stream(w http.ResponseWriter, ctx context.Context, v2 ...bool) {
 	b.mu.Lock()
 	if b.events != nil {
 		b.mu.Unlock()
@@ -86,6 +90,7 @@ func (b *Broker) stream(w http.ResponseWriter, ctx context.Context) {
 	}
 	events := make(chan Challenge, 128)
 	b.events = events
+	b.v2 = len(v2) > 0 && v2[0]
 	b.mu.Unlock()
 	defer func() { b.mu.Lock(); b.cancelLocked(""); b.events = nil; b.mu.Unlock() }()
 	w.Header().Set("Content-Type", "application/x-ndjson")

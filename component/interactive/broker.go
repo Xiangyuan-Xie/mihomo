@@ -7,35 +7,55 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/exp/slices"
 )
 
 var Default = new(Broker)
 var ErrUnavailable = errors.New("interactive client unavailable")
 
+type Response struct {
+	Username string `json:"username,omitempty"`
+	Response string `json:"response"`
+}
+
 type Challenge struct {
-	ID       string `json:"id"`
-	Protocol string `json:"protocol"`
-	Method   string `json:"method"`
-	Node     string `json:"node"`
-	Server   string `json:"server"`
-	Prompt   string `json:"prompt"`
-	Expires  int64  `json:"expires"`
-	State    string `json:"state"`
+	SessionID string   `json:"sessionId,omitempty"`
+	Kind      string   `json:"kind,omitempty"`
+	Username  string   `json:"username,omitempty"`
+	Choices   []string `json:"choices,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	ID        string   `json:"id"`
+	Protocol  string   `json:"protocol"`
+	Method    string   `json:"method"`
+	Node      string   `json:"node"`
+	Server    string   `json:"server"`
+	Prompt    string   `json:"prompt"`
+	Expires   int64    `json:"expires"`
+	State     string   `json:"state"`
+	Reason    string   `json:"reason,omitempty"`
 }
 
 type Session struct {
-	b      *Broker
-	info   Challenge
-	answer chan string
-	cancel context.CancelFunc
+	b                *Broker
+	info             Challenge
+	deadline         time.Time
+	timer            *time.Timer
+	responseDeadline time.Time
+	timeoutReason    string
+	answer           chan Response
+	cancel           context.CancelFunc
 }
 
 type Broker struct {
 	mu     sync.Mutex
 	active map[string]*Session
 	events chan Challenge
+	v2     bool
 }
 
 func (b *Broker) Ready() bool {
@@ -46,12 +66,53 @@ func (b *Broker) Ready() bool {
 
 // Open registers a request only after a verified challenge has arrived.
 func (b *Broker) Open(ctx context.Context, c Challenge, cancel context.CancelFunc) (*Session, error) {
+	return b.open(ctx, c, cancel, nil)
+}
+
+// Next atomically retires the previous request without closing the dialog.
+func (s *Session) Next(ctx context.Context, c Challenge) (*Session, error) {
+	return s.b.open(ctx, c, s.cancel, s)
+}
+
+func (b *Broker) open(ctx context.Context, c Challenge, cancel context.CancelFunc, prev *Session) (*Session, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.events == nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
+	if c.Kind == "" {
+		c.Kind = "text"
+	}
+	switch c.Kind {
+	case "text":
+	case "credentials", "select", "confirm", "browser":
+		if !b.v2 {
+			return nil, ErrUnavailable
+		}
+	default:
+		return nil, ErrUnavailable
+	}
+	deadline := time.Now().Add(300 * time.Second)
+	if prev != nil {
+		if prev.expireResponseLocked() {
+			return nil, context.DeadlineExceeded
+		}
+		if !b.v2 || b.active[prev.info.ID] != prev || prev.info.State != "submitted" || c.Node != prev.info.Node || c.Protocol != prev.info.Protocol || c.Server != prev.info.Server {
+			return nil, ErrUnavailable
+		}
+		deadline = prev.deadline
+		c.SessionID = prev.info.SessionID
+	} else {
+		var sid [16]byte
+		if _, err := rand.Read(sid[:]); err != nil {
+			return nil, err
+		}
+		c.SessionID = hex.EncodeToString(sid[:])
+	}
 	for _, s := range b.active {
+		if s == prev {
+			continue
+		}
 		if s.info.Node == c.Node && s.info.Protocol == c.Protocol {
 			return nil, ErrUnavailable
 		}
@@ -60,18 +121,40 @@ func (b *Broker) Open(ctx context.Context, c Challenge, cancel context.CancelFun
 	if _, err := rand.Read(id[:]); err != nil {
 		return nil, err
 	}
-	until := time.Now().Add(120 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(until) {
-		until = d
+	// The caller supplies only hard deadlines (handshake and server).
+	// A local input budget must never shorten the response window.
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
 	}
+	until := deadline
+	if input := time.Now().Add(120 * time.Second); c.Kind != "text" && input.Before(until) {
+		until = input
+	}
+	if !until.After(time.Now()) {
+		return nil, context.DeadlineExceeded
+	}
+	c.Reason = ""
 	c.ID, c.Expires, c.State = hex.EncodeToString(id[:]), until.UnixMilli(), "pending"
-	s := &Session{b: b, info: c, answer: make(chan string, 1), cancel: cancel}
+	s := &Session{b: b, info: c, answer: make(chan Response, 1), deadline: deadline, cancel: cancel}
 	if b.active == nil {
 		b.active = make(map[string]*Session)
 	}
 	select {
 	case b.events <- c:
+		if prev != nil {
+			prev.timer.Stop()
+			delete(b.active, prev.info.ID)
+		}
 		b.active[c.ID] = s
+		s.timer = time.AfterFunc(time.Until(until), func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			// Stop may race an already scheduled callback. Only a pending
+			// request can expire on the input clock.
+			if b.active[c.ID] == s && s.info.State == "pending" {
+				b.finishLocked(s, "expired")
+			}
+		})
 	default:
 		return nil, ErrUnavailable
 	}
@@ -79,21 +162,36 @@ func (b *Broker) Open(ctx context.Context, c Challenge, cancel context.CancelFun
 }
 
 func (s *Session) Wait(ctx context.Context) (string, error) {
-	t := time.NewTimer(time.Until(time.UnixMilli(s.info.Expires)))
-	defer t.Stop()
+	r, err := s.WaitResponse(ctx)
+	return r.Response, err
+}
+
+func (s *Session) WaitResponse(ctx context.Context) (Response, error) {
 	select {
 	case <-ctx.Done():
 		s.b.end(s, ctx.Err())
-		return "", ctx.Err()
-	case <-t.C:
-		s.b.end(s, context.DeadlineExceeded)
-		return "", context.DeadlineExceeded
+		return Response{}, ctx.Err()
 	case a := <-s.answer:
-		if a == "" {
-			return "", context.Canceled
+		if a.Response == "" {
+			if s.info.State == "expired" {
+				return Response{}, context.DeadlineExceeded
+			}
+			return Response{}, context.Canceled
 		}
 		return a, ctx.Err()
 	}
+}
+
+// expireResponseLocked checks the clock as well as the timer: a delayed
+// callback must not let an expired response start another stage.
+func (s *Session) expireResponseLocked() bool {
+	if s.b.active[s.info.ID] != s || s.responseDeadline.IsZero() || time.Now().Before(s.responseDeadline) {
+		return false
+	}
+	s.info.Reason = s.timeoutReason
+	s.b.finishLocked(s, "expired")
+	s.cancel()
+	return true
 }
 
 // Finish reports the actual protocol result, not just receipt of input.
@@ -101,9 +199,12 @@ func (s *Session) Finish(err error) { s.b.end(s, err) }
 func (b *Broker) end(s *Session, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if s.expireResponseLocked() {
+		return
+	}
 	state := "approved"
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
 		state = "expired"
 	case errors.Is(err, context.Canceled):
 		state = "cancelled"
@@ -118,10 +219,18 @@ func (b *Broker) finishLocked(s *Session, state string) {
 		return
 	}
 	delete(b.active, s.info.ID)
-	if s.info.State == "pending" {
-		s.answer <- ""
+	s.timer.Stop()
+	pending := s.info.State == "pending"
+	if state == "expired" && s.info.Reason == "" {
+		s.info.Reason = "deadline"
+		if pending && s.info.Expires < s.deadline.UnixMilli() {
+			s.info.Reason = "input"
+		}
 	}
 	s.info.State = state
+	if pending {
+		s.answer <- Response{}
+	}
 	select {
 	case b.events <- s.info:
 	default:
@@ -129,19 +238,56 @@ func (b *Broker) finishLocked(s *Session, state string) {
 }
 
 func (b *Broker) resolve(id, answer string) bool {
+	return b.respond(id, Response{Response: answer})
+}
+
+func (b *Broker) respond(id string, answer Response) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	s := b.active[id]
-	if s == nil || s.info.State != "pending" || time.Now().UnixMilli() >= s.info.Expires {
+	if s == nil {
 		return false
 	}
-	if answer == "" {
+	if answer.Response == "" {
 		b.finishLocked(s, "cancelled")
 		s.cancel()
-	} else {
-		s.info.State = "submitted"
-		s.answer <- answer
+		return true
 	}
+	if s.info.State != "pending" || time.Now().UnixMilli() >= s.info.Expires {
+		return false
+	}
+	if s.info.Kind == "credentials" {
+		answer.Username = strings.TrimSpace(answer.Username)
+		if answer.Username == "" || len(answer.Username) > 512 || strings.ContainsAny(answer.Username, "\x00\r\n") {
+			return false
+		}
+	} else if answer.Username != "" {
+		return false
+	}
+	switch s.info.Kind {
+	case "select":
+		if !slices.Contains(s.info.Choices, answer.Response) {
+			return false
+		}
+	case "confirm", "browser":
+		if answer.Response != "yes" {
+			return false
+		}
+	}
+	s.timer.Stop()
+	s.info.State = "submitted"
+	s.responseDeadline = time.Now().Add(30 * time.Second)
+	s.timeoutReason = "response"
+	if !s.deadline.After(s.responseDeadline) {
+		s.responseDeadline = s.deadline
+		s.timeoutReason = "deadline"
+	}
+	s.timer = time.AfterFunc(time.Until(s.responseDeadline), func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s.expireResponseLocked()
+	})
+	s.answer <- answer
 	return true
 }
 
