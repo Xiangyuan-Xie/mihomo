@@ -34,6 +34,7 @@ type internalProxyState struct {
 }
 
 type Proxy struct {
+	testURL string
 	C.ProxyAdapter
 	alive   atomic.Bool
 	history *queue.Queue[C.DelayHistory]
@@ -45,9 +46,17 @@ func (p *Proxy) Adapter() C.ProxyAdapter {
 	return p.ProxyAdapter
 }
 
+// Index all history lookups by the same target that was actually tested.
+func (p *Proxy) effectiveTestURL(fallback string) string {
+	if p.testURL != "" {
+		return p.testURL
+	}
+	return fallback
+}
+
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.Load(p.effectiveTestURL(url)); ok {
 		return state.alive.Load()
 	}
 
@@ -80,7 +89,7 @@ func (p *Proxy) DelayHistory() []C.DelayHistory {
 func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
 	var queueM []C.DelayHistory
 
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.Load(p.effectiveTestURL(url)); ok {
 		queueM = state.history.Copy()
 	}
 	histories := []C.DelayHistory{}
@@ -123,7 +132,7 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
 	alive := false
 	var history C.DelayHistory
 
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.Load(p.effectiveTestURL(url)); ok {
 		alive = state.alive.Load()
 		history = state.history.Last()
 	}
@@ -143,6 +152,9 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 
 	mapping := map[string]any{}
 	_ = json.Unmarshal(inner, &mapping)
+	if p.testURL != "" {
+		mapping["testUrl"] = p.testURL
+	}
 	mapping["history"] = p.DelayHistory()
 	mapping["extra"] = p.ExtraDelayHistories()
 	mapping["alive"] = p.alive.Load()
@@ -166,6 +178,11 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
+	if p.testURL != "" && p.testURL != url {
+		// A group's expected status belongs to its own endpoint.
+		expectedStatus = nil
+	}
+	url = p.effectiveTestURL(url)
 	var satisfied bool
 
 	defer func() {

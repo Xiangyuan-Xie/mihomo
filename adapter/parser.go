@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
@@ -15,6 +16,18 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		return nil, fmt.Errorf("missing type")
 	}
 
+	var testURL string
+	if raw, exists := mapping["test-url"]; exists {
+		value, ok := raw.(string)
+		u, err := url.Parse(value)
+		if !ok || err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, fmt.Errorf("invalid proxy test-url: expected HTTP(S) URL without credentials or fragment")
+		}
+		if addr, err := urlToMetadata(value); err != nil || addr.DstPort == 0 {
+			return nil, fmt.Errorf("invalid proxy test-url address")
+		}
+		testURL = value
+	}
 	opt := applyProxyOptions(options...)
 	basicOption := outbound.BasicOption{
 		DialerForAPI: opt.DialerForAPI,
@@ -248,7 +261,9 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	}
 
 	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
-	return NewProxy(proxy), nil
+	p := NewProxy(proxy)
+	p.testURL = testURL
+	return p, nil
 }
 
 type proxyOption struct {
