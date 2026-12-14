@@ -1,6 +1,6 @@
-# Interactive authentication v1
+# Interactive authentication v2
 
-Check for the exact line "Interactive-Auth: 1" in -v output. Only when spawning
+Check for the exact line "Interactive-Auth: 2" in -v output. Only when spawning
 a compatible attached core, set MIHOMO_INTERACTIVE_AUTH=1 and write 32 random
 bytes into a dedicated inherited stdin. Keep stdin open for the child lifetime.
 Do not use -f - in this mode. Do not persist or log the key, input or messages.
@@ -11,12 +11,20 @@ pipe mihomo-auth-<suffix>. The local HTTP server is not mounted on any
 other controller. Send Authorization: Bearer followed by a space and the
 lower-case hex encoding of the full raw key. Use a fresh key on restart.
 
-* GET /auth/events: one NDJSON stream, empty ID indicates readiness or heartbeat.
+* GET /auth/capabilities: require version 2 and check manualTest and kinds.
+* GET /auth/events: set X-Interactive-Auth: 2 for the single NDJSON stream.
+  Empty ID indicates readiness or heartbeat.
+* POST /auth/prepare-test: send group, node and optional provider only on a
+  manual test of the selected node. Run the delay test after a ready result.
+  Other results are skipped, cancelled and failed.
 * GET /auth/challenges: JSON snapshot after subscribing. Merge by ID.
-* POST /auth/challenges/{id}/response: JSON object with string field response.
+* POST /auth/challenges/{id}/response: JSON object with string field response
+  and a username for credentials only.
 * DELETE /auth/challenges/{id}: cancel pending input.
 
-Events have id, protocol, method, node, server, prompt, expires (Unix ms)
+Each login has a sessionId. Each stage has its own id and kind (credentials,
+text, select, confirm or browser). Replace the previous stage for the same
+sessionId. Events also have protocol, method, node, server, prompt, expires (Unix ms)
 and state. Show pending requests as plain text. Submitted input is not
 approval. Only approved indicates completed authentication; cancelled,
 expired and rejected are terminal. Mutations return 204 once, 409 on

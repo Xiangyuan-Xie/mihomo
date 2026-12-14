@@ -223,13 +223,6 @@ func SelectionSnapshot() (map[string]C.Proxy, []C.Rule) {
 	return proxies, rules
 }
 
-// ProxySnapshot reads both immutable maps from the same configuration.
-func ProxySnapshot() (map[string]C.Proxy, map[string]P.ProxyProvider) {
-	configMux.RLock()
-	defer configMux.RUnlock()
-	return proxies, providers
-}
-
 func Proxies() map[string]C.Proxy {
 	return proxies
 }

@@ -46,11 +46,12 @@ func (b *Broker) handler(key string) http.Handler {
 		case path == "/auth/prepare-test" && r.Method == "POST":
 			b.prepareTest(w, r)
 			return
-		case path == "/auth/sessions":
-			b.sessions(w, r)
-			return
 		case r.Method == "GET" && path == "/auth/events":
-			b.stream(w, r.Context(), r.Header.Get("X-Interactive-Auth") == "2")
+			if r.Header.Get("X-Interactive-Auth") != "2" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			b.stream(w, r.Context())
 			return
 		case r.Method == "GET" && path == "/auth/capabilities":
 			w.Header().Set("Content-Type", "application/json")
@@ -87,7 +88,7 @@ func (b *Broker) handler(key string) http.Handler {
 	})
 }
 
-func (b *Broker) stream(w http.ResponseWriter, ctx context.Context, v2 ...bool) {
+func (b *Broker) stream(w http.ResponseWriter, ctx context.Context) {
 	b.mu.Lock()
 	if b.events != nil {
 		b.mu.Unlock()
@@ -96,7 +97,6 @@ func (b *Broker) stream(w http.ResponseWriter, ctx context.Context, v2 ...bool) 
 	}
 	events := make(chan Challenge, 128)
 	b.events = events
-	b.v2 = len(v2) > 0 && v2[0]
 	b.mu.Unlock()
 	defer func() { b.mu.Lock(); b.cancelLocked(""); b.events = nil; b.mu.Unlock(); b.release(true) }()
 	w.Header().Set("Content-Type", "application/x-ndjson")

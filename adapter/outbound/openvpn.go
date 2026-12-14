@@ -39,7 +39,6 @@ type OpenVPN struct {
 	retryAfter          time.Time
 	interactiveRequired bool
 	authMu              sync.Mutex
-	authState           string
 	abortLogin          context.CancelFunc
 	loggedOut           bool
 }
@@ -247,20 +246,6 @@ func (o *OpenVPN) Close() error {
 	return o.disconnect()
 }
 
-func (o *OpenVPN) setAuthState(state string) { o.authMu.Lock(); o.authState = state; o.authMu.Unlock() }
-
-func (o *OpenVPN) LoginStatus() (string, string) {
-	o.authMu.Lock()
-	defer o.authMu.Unlock()
-	if o.loggedOut {
-		return "openvpn", "logged-out"
-	}
-	if o.authState == "" {
-		return "openvpn", "idle"
-	}
-	return "openvpn", o.authState
-}
-
 func (o *OpenVPN) NeedsInteraction() bool {
 	o.authMu.Lock()
 	defer o.authMu.Unlock()
@@ -393,7 +378,7 @@ func (o *OpenVPN) runLogin(ctx context.Context, manual bool) (ipStack, resolver.
 	return o.startLocked(runCtx, false)
 }
 
-func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (_ ipStack, _ resolver.Resolver, result error) {
+func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (ipStack, resolver.Resolver, error) {
 	handshakeCtx, cancel := context.WithCancel(handshakeCtx)
 	defer cancel()
 	o.authMu.Lock()
@@ -408,19 +393,12 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (_ ipSt
 		o.authMu.Unlock()
 		return nil, nil, errors.New("openvpn logged out; sign in manually")
 	}
-	o.authState, o.abortLogin = "authenticating", cancel
+	o.abortLogin = cancel
 	o.authMu.Unlock()
 	var session *interactive.Session
 	defer func() {
 		o.authMu.Lock()
 		o.abortLogin = nil
-		if result == nil {
-			o.authState = "connected"
-		} else if o.authState == "authenticated" {
-			o.authState = "tunnel-failed"
-		} else {
-			o.authState = "failed"
-		}
 		o.authMu.Unlock()
 	}()
 	ask := func(ctx context.Context, c interactive.Challenge) (interactive.Response, error) {
@@ -445,7 +423,7 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (_ ipSt
 		return session.WaitResponse(ctx)
 	}
 	prompt := func(ctx context.Context, request ovpn.ChallengeRequest) (string, error) {
-		a, err := ask(ctx, interactive.Challenge{Method: request.Method, Prompt: request.Prompt})
+		a, err := ask(ctx, interactive.Challenge{Kind: "text", Method: request.Method, Prompt: request.Prompt})
 		return a.Response, err
 	}
 	credentials := func(ctx context.Context) (string, string, error) {
@@ -494,7 +472,6 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (_ ipSt
 		}
 		return nil, nil, err
 	}
-	o.setAuthState("authenticated")
 	log.Debugln("[OpenVPN](%s) handshake complete: prefixes=%v routes=%v peer-id=%d dns=%v redirect=%t block-ipv6=%t", o.name, push.Prefixes, push.Routes, push.PeerID, push.DNS, push.Redirect, push.BlockIPv6)
 
 	mtu := o.option.MTU
@@ -574,7 +551,6 @@ func (o *OpenVPN) startPacketLoops() {
 			_ = tunDevice.Close()
 			_ = o.runLock.Acquire(context.Background(), 1)
 			if o.client == client {
-				o.setAuthState("idle")
 				o.client = nil
 				o.tunDevice = nil
 				o.running = false

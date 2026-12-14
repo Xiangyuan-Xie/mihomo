@@ -27,7 +27,7 @@ func TestInteractiveDeadlines(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b := &Broker{events: make(chan Challenge, 4), v2: true}
+				b := &Broker{events: make(chan Challenge, 4)}
 				parent, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				ctx, stop := context.WithTimeout(parent, tc.hard)
@@ -77,7 +77,7 @@ func TestNextStageRetiresResponseTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		b := &Broker{events: make(chan Challenge, 4), v2: true}
+		b := &Broker{events: make(chan Challenge, 4)}
 		s, err := b.Open(ctx, Challenge{Kind: "credentials"}, cancel)
 		if err != nil {
 			t.Fatal(err)
@@ -95,7 +95,7 @@ func TestNextStageRetiresResponseTimer(t *testing.T) {
 		}
 		time.Sleep(135 * time.Second)
 		synctest.Wait()
-		if ctx.Err() != nil || !b.resolve(otp.info.ID, "fixture") {
+		if ctx.Err() != nil || !b.respond(otp.info.ID, Response{Response: "fixture"}) {
 			t.Fatal("old timer interrupted OTP")
 		}
 		otp.Finish(nil)

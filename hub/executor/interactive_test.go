@@ -17,7 +17,6 @@ type testVPN struct{ *outbound.Base }
 func (*testVPN) PrepareTest(context.Context) error { return nil }
 func (*testVPN) NeedsInteraction() bool            { return true }
 func (*testVPN) Logout()                           {}
-func (*testVPN) LoginStatus() (string, string)     { return "openvpn", "idle" }
 
 func TestNestedSelection(t *testing.T) {
 	direct := adapter.NewProxy(outbound.NewDirect())

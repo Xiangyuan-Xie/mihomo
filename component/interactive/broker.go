@@ -55,7 +55,6 @@ type Broker struct {
 	mu      sync.Mutex
 	active  map[string]*Session
 	events  chan Challenge
-	v2      bool
 	testsMu sync.Mutex
 	tests   map[Login]*probe
 }
@@ -82,15 +81,8 @@ func (b *Broker) open(ctx context.Context, c Challenge, cancel context.CancelFun
 	if b.events == nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
-	if c.Kind == "" {
-		c.Kind = "text"
-	}
 	switch c.Kind {
-	case "text":
-	case "credentials", "select", "confirm", "browser":
-		if !b.v2 {
-			return nil, ErrUnavailable
-		}
+	case "text", "credentials", "select", "confirm", "browser":
 	default:
 		return nil, ErrUnavailable
 	}
@@ -99,7 +91,7 @@ func (b *Broker) open(ctx context.Context, c Challenge, cancel context.CancelFun
 		if prev.expireResponseLocked() {
 			return nil, context.DeadlineExceeded
 		}
-		if !b.v2 || b.active[prev.info.ID] != prev || prev.info.State != "submitted" || c.Node != prev.info.Node || c.Protocol != prev.info.Protocol || c.Server != prev.info.Server {
+		if b.active[prev.info.ID] != prev || prev.info.State != "submitted" || c.Node != prev.info.Node || c.Protocol != prev.info.Protocol || c.Server != prev.info.Server {
 			return nil, ErrUnavailable
 		}
 		deadline = prev.deadline
@@ -161,11 +153,6 @@ func (b *Broker) open(ctx context.Context, c Challenge, cancel context.CancelFun
 		return nil, ErrUnavailable
 	}
 	return s, nil
-}
-
-func (s *Session) Wait(ctx context.Context) (string, error) {
-	r, err := s.WaitResponse(ctx)
-	return r.Response, err
 }
 
 func (s *Session) WaitResponse(ctx context.Context) (Response, error) {
@@ -237,10 +224,6 @@ func (b *Broker) finishLocked(s *Session, state string) {
 	case b.events <- s.info:
 	default:
 	}
-}
-
-func (b *Broker) resolve(id, answer string) bool {
-	return b.respond(id, Response{Response: answer})
 }
 
 func (b *Broker) respond(id string, answer Response) bool {

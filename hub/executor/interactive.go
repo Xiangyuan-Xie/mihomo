@@ -75,31 +75,4 @@ func init() {
 		proxies, rules := tunnel.SelectionSnapshot()
 		return selectedLogins(proxies, rules, tunnel.Mode())
 	}
-	interactive.Lookup = func() map[string]interactive.Login {
-		result := map[string]interactive.Login{}
-		seen := map[string]interactive.Login{}
-		add := func(p C.Proxy) {
-			if login := loginAdapter(p); login != nil {
-				// Do not send commands to ambiguous provider entries.
-				if old, exists := seen[p.Name()]; exists && old != login {
-					delete(result, p.Name())
-					return
-				}
-				if _, exists := seen[p.Name()]; !exists {
-					seen[p.Name()] = login
-					result[p.Name()] = login
-				}
-			}
-		}
-		proxies, providers := tunnel.ProxySnapshot()
-		for _, proxy := range proxies {
-			add(proxy)
-		}
-		for _, provider := range providers {
-			for _, proxy := range provider.Proxies() {
-				add(proxy)
-			}
-		}
-		return result
-	}
 }

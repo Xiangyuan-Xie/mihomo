@@ -12,10 +12,9 @@ type testLogin struct {
 	start         chan struct{}
 }
 
-func (n *testLogin) Name() string                  { return "vpn" }
-func (n *testLogin) LoginStatus() (string, string) { return "openvpn", "idle" }
-func (n *testLogin) Logout()                       { n.stops++ }
-func (n *testLogin) NeedsInteraction() bool        { return true }
+func (n *testLogin) Name() string           { return "vpn" }
+func (n *testLogin) Logout()                { n.stops++ }
+func (n *testLogin) NeedsInteraction() bool { return true }
 func (n *testLogin) PrepareTest(ctx context.Context) error {
 	n.starts++
 	if n.start != nil {
@@ -28,7 +27,7 @@ func (n *testLogin) PrepareTest(ctx context.Context) error {
 func TestManualProbe(t *testing.T) {
 	prev := Selected
 	defer func() { Selected = prev }()
-	b := &Broker{events: make(chan Challenge, 4), v2: true}
+	b := &Broker{events: make(chan Challenge, 4)}
 	n := &testLogin{}
 	group := Selection{Login: n, Provider: "src"}
 	paths := map[string]Selection{"A": group, "B": group}

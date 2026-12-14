@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+type Login interface {
+	Logout()
+	PrepareTest(context.Context) error
+	NeedsInteraction() bool
+	Name() string
+}
+
 // Selected resolves live selector paths without touching provider health checks.
 // Only the immediate group containing the requested leaf authorizes its click.
 type Selection struct {
@@ -36,14 +43,11 @@ func (b *Broker) prepareTest(w http.ResponseWriter, r *http.Request) {
 
 func (b *Broker) prepare(ctx context.Context, group, node, provider string) string {
 	b.testsMu.Lock()
-	b.mu.Lock()
-	ready := b.events != nil && b.v2
-	b.mu.Unlock()
 	if ctx.Err() != nil {
 		b.testsMu.Unlock()
 		return "cancelled"
 	}
-	if !ready || Selected == nil {
+	if !b.Ready() || Selected == nil {
 		b.testsMu.Unlock()
 		return "skipped"
 	}

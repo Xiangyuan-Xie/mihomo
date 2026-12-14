@@ -121,7 +121,7 @@ func main() {
 			fmt.Printf("Use tags: %s\n", strings.Join(tags, ", "))
 		}
 
-		fmt.Println("Interactive-Auth: 1")
+		fmt.Println("Interactive-Auth: 2")
 		return
 	}
 
