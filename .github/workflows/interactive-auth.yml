@@ -1,9 +1,9 @@
 name: Interactive authentication
 on:
   push:
-    branches: [feature/interactive-auth, feature/atrust]
+    branches: [feature/interactive-auth, feature/atrust, release/personal]
   pull_request:
-    branches: [feature/interactive-auth, feature/atrust]
+    branches: [feature/interactive-auth, feature/atrust, release/personal]
 permissions:
   contents: read
 jobs:
