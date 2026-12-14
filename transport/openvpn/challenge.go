@@ -11,8 +11,6 @@ import (
 	"unicode/utf8"
 )
 
-const challengeTimeout = 120 * time.Second
-
 var (
 	ErrChallengeUnavailable = errors.New("openvpn interactive verification unavailable")
 	ErrChallengeCanceled    = errors.New("openvpn verification canceled")
@@ -30,6 +28,15 @@ func IsAuthenticationError(err error) bool {
 // ChallengeHandler runs only after TLS verification. It must honor cancellation
 // and must never log an answer, the server's challenge state or its raw prompt.
 type ChallengeHandler func(context.Context, ChallengeRequest) (string, error)
+type CredentialsHandler func(context.Context) (username, password string, err error)
+
+func (c *ClientConfig) UsesUserPass() bool {
+	return len(bytes.TrimSpace(c.Cert)) == 0 || strings.TrimSpace(c.Username) != ""
+}
+
+func (c *ClientConfig) NeedsCredentials() bool {
+	return c.UsesUserPass() && c.Password == ""
+}
 
 type ChallengeRequest struct {
 	Method               string
@@ -79,6 +86,8 @@ func parseDynamicChallenge(payload string) error {
 // One exchange belongs to a single initial login, including a CRV1 reconnect.
 type challengeExchange struct {
 	handler      ChallengeHandler
+	credentials  CredentialsHandler
+	user, pass   string
 	node, server string
 	answered     bool
 }
@@ -94,12 +103,11 @@ func (x *challengeExchange) ask(ctx context.Context, method, prompt string, unti
 		return "", errInvalidChallenge
 	}
 	x.answered = true
-	limit := time.Now().Add(challengeTimeout)
-	if !until.IsZero() && until.Before(limit) {
-		limit = until
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
 	}
-	ctx, cancel := context.WithDeadline(ctx, limit)
-	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -133,11 +141,17 @@ func interactivePeerInfo(peer map[string]string) map[string]string {
 // TLS connection only; CR_TEXT is answered on the existing control channel.
 func Dial(ctx context.Context, cfg *ClientConfig, node string, handler ChallengeHandler,
 	open func(context.Context) (PacketIO, error)) (_ *Client, _ *PushReply, err error) {
+	return DialWithCredentials(ctx, cfg, node, handler, nil, open)
+}
+
+func DialWithCredentials(ctx context.Context, cfg *ClientConfig, node string, handler ChallengeHandler, credentials CredentialsHandler, open func(context.Context) (PacketIO, error)) (_ *Client, _ *PushReply, err error) {
 	if cfg == nil || open == nil {
 		return nil, nil, errors.New("missing openvpn config or transport")
 	}
-	exchange := &challengeExchange{handler: handler, node: node, server: cfg.RemoteAddress()}
+	exchange := &challengeExchange{handler: handler, credentials: credentials, node: node, server: cfg.RemoteAddress()}
 	defer func() {
+		exchange.user, exchange.pass = "", ""
+		exchange.credentials = nil
 		// Even a transport failure after a challenge must suppress queued
 		// logins. The server may already have delivered an SMS.
 		if !exchange.answered || err == nil {
@@ -176,7 +190,7 @@ func Dial(ctx context.Context, cfg *ClientConfig, node string, handler Challenge
 		if !errors.As(err, &retry) {
 			return nil, nil, fmt.Errorf("make OpenVPN handshake: %w", err)
 		}
-		answer, err = exchange.ask(ctx, "CRV1", retry.prompt, time.Time{})
+		answer, err = exchange.ask(ctx, "CRV1", retry.prompt, client.authPendingDeadline())
 		if err != nil {
 			return nil, nil, err
 		}

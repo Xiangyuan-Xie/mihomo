@@ -218,6 +218,25 @@ func (c *Client) Handshake(ctx context.Context) (*PushReply, error) {
 		return nil, operationContextError(handshakeCtx, err)
 	}
 
+	// Ask only on the first authenticated TLS epoch. CRV1 reconnects
+	// carry their own one-shot password; rekeys use the active token.
+	if x := c.challenge; x != nil && !x.answered && c.config.NeedsCredentials() {
+		if x.credentials == nil {
+			return nil, ErrChallengeUnavailable
+		}
+		// The interactive handler owns the input budget. Only the
+		// handshake deadline continues to apply once it accepts an answer.
+		user, pass, err := x.credentials(handshakeCtx)
+		if err != nil {
+			return nil, err
+		}
+		user = strings.TrimSpace(user)
+		if user == "" || pass == "" || len(user) > 512 || len(pass) > 512 || strings.ContainsAny(user+pass, "\r\n\x00") {
+			return nil, errInvalidChallenge
+		}
+		c.authUser, c.authPass = user, pass
+		x.user, x.pass = user, pass
+	}
 	push, err := c.doKeyExchange(handshakeCtx)
 	if err != nil {
 		return nil, operationContextError(handshakeCtx, err)
@@ -232,6 +251,9 @@ func (c *Client) Handshake(ctx context.Context) (*PushReply, error) {
 		return nil, err
 	}
 	_ = c.controlConn.SetDeadline(time.Time{})
+	// Interactive consent applies to this initial login only, never
+	// to background rekeys or the lifetime of the data channel.
+	c.challenge = nil
 	go c.watchControl()
 	return push, nil
 }
@@ -300,6 +322,9 @@ func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
 	if c.push == nil && c.challenge != nil && c.challenge.answered {
 		// Never reuse a one-shot CRV1 answer for a later key exchange.
 		c.authUser, c.authPass = strings.TrimSpace(c.config.Username), c.config.Password
+		if c.config.NeedsCredentials() {
+			c.authUser, c.authPass = c.challenge.user, c.challenge.pass
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1485,8 +1510,11 @@ func authFailedError(buf []byte) error {
 		if payload, ok := bytes.CutPrefix(m, []byte("AUTH_FAILED,CRV1:")); ok {
 			return parseDynamicChallenge(string(payload))
 		}
+		if bytes.Equal(m, []byte("AUTH_FAILED,SESSION: expired")) {
+			return fmt.Errorf("%w: AUTH_FAILED,SESSION: expired", errAuthFailed)
+		}
 		if bytes.HasPrefix(m, []byte("AUTH_FAILED")) {
-			return fmt.Errorf("%w: %s", errAuthFailed, strings.TrimSpace(string(m)))
+			return errAuthFailed
 		}
 	}
 	return errAuthFailed
@@ -1502,7 +1530,7 @@ func controlMessageError(buf []byte) error {
 	for _, m := range msgs {
 		for _, prefix := range []string{"RESTART", "HALT", "EXIT"} {
 			if bytes.HasPrefix(m, []byte(prefix)) {
-				return fmt.Errorf("%w: %s", errControlTerminated, strings.TrimSpace(string(m)))
+				return errControlTerminated
 			}
 		}
 		if bytes.HasPrefix(m, []byte("PUSH_REPLY")) {

@@ -317,8 +317,9 @@ func (c *ClientConfig) ValidateInstallScriptSubset() error {
 		if block, _ := pem.Decode(c.Key); block == nil {
 			return errors.New("inline <key> block is not PEM")
 		}
-	} else if strings.TrimSpace(c.Username) == "" {
-		return errors.New("openvpn requires either cert+key or username (auth-user-pass)")
+	}
+	if strings.TrimSpace(c.Username) == "" && c.Password != "" {
+		return errors.New("openvpn password requires username")
 	}
 	if c.PingInterval < 0 {
 		return errors.New("openvpn ping interval must be positive")

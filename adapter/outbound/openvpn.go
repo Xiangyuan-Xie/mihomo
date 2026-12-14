@@ -266,7 +266,7 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 
 	// A URL test must never start a password login, even before the server
 	// sends a challenge: the first handshake may already dispatch an SMS.
-	testingLogin := contextutils.IsURLTest(ctx) && o.config.Username != ""
+	testingLogin := contextutils.IsURLTest(ctx) && o.config.UsesUserPass()
 	if testingLogin {
 		if !o.runLock.TryAcquire(1) {
 			return nil, nil, contextutils.ErrTestRequiresLogin
@@ -301,8 +301,8 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 	// Keep a single in-flight login alive across short-lived browser
 	// requests. Close cancels runCtx, including an outstanding prompt.
 	timeout := time.Duration(o.option.HandshakeTimeout) * time.Second
-	if timeout == 0 && o.config.Username != "" && interactive.Default.Ready() {
-		timeout = 150 * time.Second
+	if timeout > 300*time.Second || timeout == 0 && o.config.UsesUserPass() && interactive.Default.Ready() {
+		timeout = 300 * time.Second
 	}
 	if timeout > 0 {
 		type runResult struct {
@@ -338,23 +338,49 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 	handshakeCtx, cancel := context.WithCancel(handshakeCtx)
 	defer cancel()
 	var session *interactive.Session
-	var prompt ovpn.ChallengeHandler
-	if interactive.Default.Ready() {
-		prompt = func(ctx context.Context, request ovpn.ChallengeRequest) (string, error) {
-			var err error
-			session, err = interactive.Default.Open(ctx, interactive.Challenge{
-				Protocol: "openvpn", Method: request.Method, Node: request.Node, Server: request.Server, Prompt: request.Prompt,
-			}, cancel)
-			if err != nil {
-				return "", ovpn.ErrChallengeUnavailable
-			}
-			return session.Wait(ctx)
+	ask := func(ctx context.Context, c interactive.Challenge) (interactive.Response, error) {
+		c.Protocol, c.Node, c.Server = "openvpn", o.Name(), o.config.RemoteAddress()
+		var next *interactive.Session
+		var err error
+		if session == nil {
+			next, err = interactive.Default.Open(ctx, c, cancel)
+		} else {
+			next, err = session.Next(ctx, c)
 		}
+		if err != nil {
+			return interactive.Response{}, ovpn.ErrChallengeUnavailable
+		}
+		session = next
+		return session.WaitResponse(ctx)
+	}
+	prompt := func(ctx context.Context, request ovpn.ChallengeRequest) (string, error) {
+		a, err := ask(ctx, interactive.Challenge{Method: request.Method, Prompt: request.Prompt})
+		return a.Response, err
+	}
+	credentials := func(ctx context.Context) (string, string, error) {
+		a, err := ask(ctx, interactive.Challenge{Kind: "credentials", Method: "auth-user-pass", Username: o.config.Username})
+		return a.Username, a.Response, err
 	}
 	log.Debugln("[OpenVPN] starting handshake")
-	client, push, err := ovpn.Dial(handshakeCtx, o.config, o.Name(), prompt, o.openPacketIO)
+	client, push, err := ovpn.DialWithCredentials(handshakeCtx, o.config, o.Name(), prompt, credentials, o.openPacketIO)
+	// PUSH_REPLY ends authentication. Local stack setup has its own status.
 	if session != nil {
 		session.Finish(err)
+		if session.Cancelled() {
+			if client != nil {
+				_ = client.Close()
+			}
+			o.retryAfter = time.Now().Add(30 * time.Second)
+			return nil, nil, context.Canceled
+		}
+		if errors.Is(err, context.Canceled) && handshakeCtx.Err() == context.Canceled {
+			// The broker expired an accepted response and interrupted the dial.
+			err = context.DeadlineExceeded
+		}
+		if err == nil && handshakeCtx.Err() != nil {
+			_ = client.Close()
+			return nil, nil, handshakeCtx.Err()
+		}
 	}
 	if err != nil {
 		// The original dialer may have timed out before the shared
@@ -371,7 +397,7 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 			reason = "authentication"
 		}
 		log.Debugln("[OpenVPN] handshake stopped: %s", reason)
-		if o.config.Username != "" && (ovpn.IsAuthenticationError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if session != nil || o.config.UsesUserPass() && (ovpn.IsAuthenticationError(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			// Coalesce retries from requests that queued behind this login.
 			o.retryAfter = time.Now().Add(30 * time.Second)
 		}
@@ -393,9 +419,15 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 		_ = tunDevice.Close()
 		return nil, nil, err
 	}
+	if err := handshakeCtx.Err(); err != nil {
+		_ = client.Close()
+		_ = tunDevice.Close()
+		return nil, nil, err
+	}
 	o.client = client
 	o.tunDevice = tunDevice
 	o.running = true
+	o.retryAfter = time.Time{}
 	if o.option.RemoteDnsResolve && len(o.dns) > 0 && o.resolver == nil {
 		nss := append([]dns.NameServer(nil), o.dns...)
 		for i := range nss {

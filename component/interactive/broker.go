@@ -310,6 +310,12 @@ func (b *Broker) cancelLocked(node string) {
 	}
 }
 
+func (s *Session) Cancelled() bool {
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	return s.info.State == "cancelled"
+}
+
 // Cancel invalidates affected logins on provider replacement or config reload.
 func (b *Broker) Cancel(node string) {
 	b.mu.Lock()

@@ -157,17 +157,24 @@ func TestClientConfigAESCBCSHA1(t *testing.T) {
 	}
 }
 
-func TestClientConfigRequiresAuth(t *testing.T) {
-	cfg := yamlStyleConfig()
-	cfg.Cert = nil
-	cfg.Key = nil
-	cfg.Username = ""
-	err := cfg.Prepare()
-	if err == nil {
-		t.Fatal("expected missing auth error")
-	}
-	if !strings.Contains(err.Error(), "cert+key or username") {
-		t.Fatalf("unexpected error: %v", err)
+func TestClientAuthenticationModes(t *testing.T) {
+	for _, tt := range []struct {
+		cert            bool
+		user, pass      string
+		prompt, invalid bool
+	}{
+		{false, "", "", true, false}, {false, "user", "", true, false}, {false, "user", "legacy", false, false},
+		{true, "", "", false, false}, {true, "user", "", true, false}, {true, "user", "legacy", false, false}, {false, "", "bad", false, true},
+	} {
+		cfg := yamlStyleConfig()
+		if !tt.cert {
+			cfg.Cert = nil
+			cfg.Key = nil
+		}
+		cfg.Username, cfg.Password = tt.user, tt.pass
+		if err := cfg.Prepare(); (err != nil) != tt.invalid || cfg.NeedsCredentials() != tt.prompt {
+			t.Errorf("cert=%v, prompt=%v: %v", tt.cert, tt.prompt, err)
+		}
 	}
 }
 

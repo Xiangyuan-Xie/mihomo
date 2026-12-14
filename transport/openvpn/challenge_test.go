@@ -89,6 +89,14 @@ func TestInteractiveLogin(t *testing.T) {
 			cert, ca := newTestTLSServerCertificate(t)
 			cfg := &ClientConfig{RemoteHost: "server.invalid", RemotePort: 1194, Proto: ProtoUDP,
 				Username: "sample", Password: "test-only", CA: ca, Cipher: CipherAES128GCM, Auth: AuthSHA256}
+			asked := 0
+			if mode != "plain" {
+				cfg.Password = ""
+				if mode != "CRV1" {
+					cfg.Username = ""
+				}
+			}
+			credentials := func(context.Context) (string, string, error) { asked++; return "sample", "test-only", nil }
 			if err := cfg.Prepare(); err != nil {
 				t.Fatal(err)
 			}
@@ -124,16 +132,19 @@ func TestInteractiveLogin(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				client, _, err := Dial(ctx, cfg, "test", prompt, open)
+				client, _, err := DialWithCredentials(ctx, cfg, "test", prompt, credentials, open)
 				if client != nil {
-					if client.authPass != cfg.Password {
+					if client.challenge != nil {
+						t.Error("interactive callbacks retained after login")
+					}
+					if client.authPass != "test-only" {
 						t.Error("one-time credential retained")
 					}
 					_ = client.Close()
 				}
 				done <- err
 			}()
-			server := testLoginServer(t, ctx, next(), cert, cfg.Username, cfg.Password)
+			server := testLoginServer(t, ctx, next(), cert, "sample", "test-only")
 			send := func(msg string) {
 				t.Helper()
 				if _, err := server.Write([]byte(msg)); err != nil {
@@ -143,7 +154,7 @@ func TestInteractiveLogin(t *testing.T) {
 			switch mode {
 			case "CRV1":
 				send("AUTH_FAILED,CRV1:R:opaque:c2FtcGxl:Code: please\x00")
-				server = testLoginServer(t, ctx, next(), cert, cfg.Username, "CRV1::opaque::test-response")
+				server = testLoginServer(t, ctx, next(), cert, "sample", "CRV1::opaque::test-response")
 			case "CR_TEXT", "cancel", "rejected", "repeat":
 				send("AUTH_PENDING,timeout 30\x00INFO_PRE,CR_")
 				send("TEXT:R:Code: please\x00")
@@ -160,6 +171,9 @@ func TestInteractiveLogin(t *testing.T) {
 			}
 			select {
 			case err := <-done:
+				if mode == "plain" && asked != 0 || mode != "plain" && (asked != 1 || cfg.Password != "") {
+					t.Fatal("unexpected credential lifecycle")
+				}
 				var expected error
 				switch mode {
 				case "cancel":
