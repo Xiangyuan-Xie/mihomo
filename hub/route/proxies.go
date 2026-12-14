@@ -2,12 +2,15 @@ package route
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/interactive"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
@@ -95,6 +98,9 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if proxy.Type() != C.Selector {
+		interactive.Default.SelectionChanged()
+	}
 	cachefile.Cache().SetSelected(proxy.Name(), req.Name)
 	if SwitchProxiesCallback != nil {
 		// refresh tray menu
@@ -126,6 +132,10 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
+	if errors.Is(err, contextutils.ErrTestRequiresLogin) {
+		render.JSON(w, r, render.M{"skipped": true})
+		return
+	}
 	if ctx.Err() != nil {
 		render.Status(r, http.StatusGatewayTimeout)
 		render.JSON(w, r, ErrRequestTimeout)
@@ -151,6 +161,7 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
 	if selectAble, ok := proxy.Adapter().(outboundgroup.SelectAble); ok && proxy.Type() != C.Selector {
 		selectAble.ForceSet("")
+		interactive.Default.SelectionChanged()
 		cachefile.Cache().SetSelected(proxy.Name(), "")
 		render.NoContent(w, r)
 		return

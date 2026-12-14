@@ -43,12 +43,18 @@ func (b *Broker) handler(key string) http.Handler {
 		path := r.URL.Path
 		const prefix = "/auth/challenges/"
 		switch {
+		case path == "/auth/prepare-test" && r.Method == "POST":
+			b.prepareTest(w, r)
+			return
+		case path == "/auth/sessions":
+			b.sessions(w, r)
+			return
 		case r.Method == "GET" && path == "/auth/events":
 			b.stream(w, r.Context(), r.Header.Get("X-Interactive-Auth") == "2")
 			return
 		case r.Method == "GET" && path == "/auth/capabilities":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"version":2,"kinds":["credentials","text","select","confirm","browser"]}`)
+			_, _ = io.WriteString(w, `{"version":2,"manualTest":true,"kinds":["credentials","text","select","confirm","browser"]}`)
 			return
 		case r.Method == "GET" && path == "/auth/challenges":
 			w.Header().Set("Content-Type", "application/json")
@@ -92,7 +98,7 @@ func (b *Broker) stream(w http.ResponseWriter, ctx context.Context, v2 ...bool) 
 	b.events = events
 	b.v2 = len(v2) > 0 && v2[0]
 	b.mu.Unlock()
-	defer func() { b.mu.Lock(); b.cancelLocked(""); b.events = nil; b.mu.Unlock() }()
+	defer func() { b.mu.Lock(); b.cancelLocked(""); b.events = nil; b.mu.Unlock(); b.release(true) }()
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	out := json.NewEncoder(w)
 	ctrl := http.NewResponseController(w)

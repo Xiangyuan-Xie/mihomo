@@ -102,6 +102,7 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 }
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+	defer interactive.Default.SelectionChanged()
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
 	for _, old := range bp.proxies {

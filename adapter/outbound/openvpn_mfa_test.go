@@ -25,12 +25,35 @@ func (d *canceledLoginDialer) DialContext(context.Context, string, string) (net.
 	return nil, ovpn.ErrChallengeCanceled
 }
 
+func TestOpenVPNPassiveTraffic(t *testing.T) {
+	d := &canceledLoginDialer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o := &OpenVPN{Base: &Base{dialer: d}, config: &ovpn.ClientConfig{Proto: ovpn.ProtoTCP}, runLock: semaphore.NewWeighted(1), runCtx: ctx, option: &OpenVPNOption{}}
+	for _, c := range []context.Context{ctx, contextutils.WithURLTest(ctx)} {
+		if _, _, err := o.run(c); !errors.Is(err, contextutils.ErrTestRequiresLogin) {
+			t.Fatal("unexpected passive result")
+		}
+	}
+	if d.calls.Load() != 0 {
+		t.Fatal("passive traffic opened a login")
+	}
+	if err := o.PrepareTest(ctx); err == nil || d.calls.Load() != 1 {
+		t.Fatal("manual probe did not start")
+	}
+	o.config.Username, o.config.Password = "fixture", "fixture"
+	o.interactiveRequired = true
+	if _, _, err := o.run(ctx); !errors.Is(err, contextutils.ErrTestRequiresLogin) || d.calls.Load() != 1 {
+		t.Fatal("known MFA requirement forgotten")
+	}
+}
+
 func TestOpenVPNLoginCoalescing(t *testing.T) {
 	d := &canceledLoginDialer{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	o := &OpenVPN{
-		Base: &Base{dialer: d}, config: &ovpn.ClientConfig{Username: "sample", Proto: ovpn.ProtoTCP},
+		Base: &Base{dialer: d}, config: &ovpn.ClientConfig{Proto: ovpn.ProtoTCP, Username: "fixture", Password: "fixture"},
 		runLock: semaphore.NewWeighted(1), runCtx: ctx, option: &OpenVPNOption{HandshakeTimeout: 1},
 	}
 	check := func() {
@@ -65,5 +88,13 @@ func TestOpenVPNLoginCoalescing(t *testing.T) {
 	o.retryAfter = time.Now().Add(-time.Second)
 	if _, _, err := o.run(ctx); !errors.Is(err, ovpn.ErrChallengeCanceled) || d.calls.Load() != 2 {
 		t.Fatal("login did not resume after cooldown")
+	}
+	o.Logout()
+	if _, state := o.LoginStatus(); state != "logged-out" {
+		t.Fatal("logout ignored")
+	}
+	o.retryAfter = time.Time{}
+	if _, _, err := o.run(ctx); err == nil || d.calls.Load() != 2 {
+		t.Fatal("traffic logged back in after logout")
 	}
 }

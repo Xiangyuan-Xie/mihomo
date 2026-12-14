@@ -98,6 +98,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
+	interactive.Default.ResetTests()
 	interactive.Default.Cancel("")
 	updateProxies(cfg.Proxies, cfg.Providers)
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
@@ -533,6 +534,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	interactive.Default.ResetTests()
 	interactive.Default.Cancel("")
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()

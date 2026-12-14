@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
+
+	"github.com/metacubex/mihomo/component/interactive"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -15,9 +18,10 @@ type SelectorOption struct {
 
 type Selector struct {
 	*GroupBase
-	disableUDP bool
-	selected   string
-	testUrl    string
+	disableUDP  bool
+	selectionMu sync.RWMutex
+	selected    string
+	testUrl     string
 }
 
 // DialContext implements C.ProxyAdapter
@@ -83,7 +87,7 @@ func (s *Selector) Now() string {
 func (s *Selector) Set(name string) error {
 	for _, proxy := range s.GetProxies(false) {
 		if proxy.Name() == name {
-			s.selected = name
+			s.ForceSet(name)
 			return nil
 		}
 	}
@@ -92,7 +96,10 @@ func (s *Selector) Set(name string) error {
 }
 
 func (s *Selector) ForceSet(name string) {
+	s.selectionMu.Lock()
 	s.selected = name
+	s.selectionMu.Unlock()
+	interactive.Default.SelectionChanged()
 }
 
 // Unwrap implements C.ProxyAdapter
@@ -102,6 +109,8 @@ func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (s *Selector) selectedProxy(touch bool) C.Proxy {
 	proxies := s.GetProxies(touch)
+	s.selectionMu.RLock()
+	defer s.selectionMu.RUnlock()
 	for _, proxy := range proxies {
 		if proxy.Name() == s.selected {
 			return proxy

@@ -52,10 +52,12 @@ type Session struct {
 }
 
 type Broker struct {
-	mu     sync.Mutex
-	active map[string]*Session
-	events chan Challenge
-	v2     bool
+	mu      sync.Mutex
+	active  map[string]*Session
+	events  chan Challenge
+	v2      bool
+	testsMu sync.Mutex
+	tests   map[Login]*probe
 }
 
 func (b *Broker) Ready() bool {

@@ -32,11 +32,16 @@ type OpenVPN struct {
 	resolver  resolver.Resolver
 	dns       []dns.NameServer
 
-	runCtx     context.Context
-	runCancel  context.CancelFunc
-	runLock    *semaphore.Weighted
-	running    bool
-	retryAfter time.Time
+	runCtx              context.Context
+	runCancel           context.CancelFunc
+	runLock             *semaphore.Weighted
+	running             bool
+	retryAfter          time.Time
+	interactiveRequired bool
+	authMu              sync.Mutex
+	authState           string
+	abortLogin          context.CancelFunc
+	loggedOut           bool
 }
 
 type OpenVPNOption struct {
@@ -239,11 +244,51 @@ func (o *OpenVPN) Close() error {
 	if o.runCancel != nil {
 		o.runCancel()
 	}
+	return o.disconnect()
+}
+
+func (o *OpenVPN) setAuthState(state string) { o.authMu.Lock(); o.authState = state; o.authMu.Unlock() }
+
+func (o *OpenVPN) LoginStatus() (string, string) {
+	o.authMu.Lock()
+	defer o.authMu.Unlock()
+	if o.loggedOut {
+		return "openvpn", "logged-out"
+	}
+	if o.authState == "" {
+		return "openvpn", "idle"
+	}
+	return "openvpn", o.authState
+}
+
+func (o *OpenVPN) NeedsInteraction() bool {
+	o.authMu.Lock()
+	defer o.authMu.Unlock()
+	return o.interactiveRequired || o.config.NeedsCredentials()
+}
+
+func (o *OpenVPN) PrepareTest(ctx context.Context) error {
+	_, _, err := o.runLogin(ctx, true)
+	return err
+}
+
+func (o *OpenVPN) Logout() {
+	o.authMu.Lock()
+	o.loggedOut = true
+	if o.abortLogin != nil {
+		o.abortLogin()
+	}
+	o.authMu.Unlock()
+	_ = o.disconnect()
+}
+
+func (o *OpenVPN) disconnect() error {
 	_ = o.runLock.Acquire(context.Background(), 1)
 	client := o.client
 	tunDevice := o.tunDevice
 	o.client = nil
 	o.tunDevice = nil
+	o.resolver = nil
 	o.running = false
 	o.runLock.Release(1)
 
@@ -257,6 +302,10 @@ func (o *OpenVPN) Close() error {
 }
 
 func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
+	return o.runLogin(ctx, false)
+}
+
+func (o *OpenVPN) runLogin(ctx context.Context, manual bool) (ipStack, resolver.Resolver, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	stop := contextutils.AfterFunc(o.runCtx, cancel)
 	defer func() {
@@ -264,10 +313,10 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		cancel()
 	}()
 
-	// A URL test must never start a password login, even before the server
-	// sends a challenge: the first handshake may already dispatch an SMS.
-	testingLogin := contextutils.IsURLTest(ctx) && o.config.UsesUserPass()
-	if testingLogin {
+	// Non-interactive traffic may reuse a tunnel but must not wait on a
+	// dialog. Background probes never initiate password authentication.
+	passive := !manual && (o.NeedsInteraction() || contextutils.IsURLTest(ctx) && o.config.UsesUserPass())
+	if passive {
 		if !o.runLock.TryAcquire(1) {
 			return nil, nil, contextutils.ErrTestRequiresLogin
 		}
@@ -291,11 +340,21 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		return nil, nil, o.runCtx.Err()
 	}
 
-	if testingLogin {
+	if !manual && (passive || o.NeedsInteraction()) {
 		return nil, nil, contextutils.ErrTestRequiresLogin
 	}
-	if time.Now().Before(o.retryAfter) {
+	if !manual && time.Now().Before(o.retryAfter) {
 		return nil, nil, errors.New("openvpn login paused after unsuccessful authentication")
+	}
+
+	if manual {
+		timeout := time.Duration(o.option.HandshakeTimeout) * time.Second
+		if timeout <= 0 || timeout > 300*time.Second {
+			timeout = 300 * time.Second
+		}
+		handshake, stop := context.WithTimeout(runCtx, timeout)
+		defer stop()
+		return o.startLocked(handshake, true)
 	}
 
 	// Keep a single in-flight login alive across short-lived browser
@@ -319,7 +378,7 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 			handshakeCtx, handshakeCancel := context.WithTimeout(o.runCtx, timeout)
 			defer handshakeCancel()
 
-			tunDevice, r, err := o.startLocked(handshakeCtx)
+			tunDevice, r, err := o.startLocked(handshakeCtx, false)
 			resultCh <- runResult{tunDevice: tunDevice, resolver: r, err: err}
 		}()
 
@@ -331,14 +390,46 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 		}
 	}
 
-	return o.startLocked(runCtx)
+	return o.startLocked(runCtx, false)
 }
 
-func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.Resolver, error) {
+func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (_ ipStack, _ resolver.Resolver, result error) {
 	handshakeCtx, cancel := context.WithCancel(handshakeCtx)
 	defer cancel()
+	o.authMu.Lock()
+	if manual && handshakeCtx.Err() == nil {
+		o.loggedOut = false
+	}
+	if err := handshakeCtx.Err(); err != nil {
+		o.authMu.Unlock()
+		return nil, nil, err
+	}
+	if o.loggedOut {
+		o.authMu.Unlock()
+		return nil, nil, errors.New("openvpn logged out; sign in manually")
+	}
+	o.authState, o.abortLogin = "authenticating", cancel
+	o.authMu.Unlock()
 	var session *interactive.Session
+	defer func() {
+		o.authMu.Lock()
+		o.abortLogin = nil
+		if result == nil {
+			o.authState = "connected"
+		} else if o.authState == "authenticated" {
+			o.authState = "tunnel-failed"
+		} else {
+			o.authState = "failed"
+		}
+		o.authMu.Unlock()
+	}()
 	ask := func(ctx context.Context, c interactive.Challenge) (interactive.Response, error) {
+		o.authMu.Lock()
+		o.interactiveRequired = true
+		o.authMu.Unlock()
+		if !manual {
+			return interactive.Response{}, contextutils.ErrTestRequiresLogin
+		}
 		c.Protocol, c.Node, c.Server = "openvpn", o.Name(), o.config.RemoteAddress()
 		var next *interactive.Session
 		var err error
@@ -403,6 +494,7 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 		}
 		return nil, nil, err
 	}
+	o.setAuthState("authenticated")
 	log.Debugln("[OpenVPN](%s) handshake complete: prefixes=%v routes=%v peer-id=%d dns=%v redirect=%t block-ipv6=%t", o.name, push.Prefixes, push.Routes, push.PeerID, push.DNS, push.Redirect, push.BlockIPv6)
 
 	mtu := o.option.MTU
@@ -482,6 +574,7 @@ func (o *OpenVPN) startPacketLoops() {
 			_ = tunDevice.Close()
 			_ = o.runLock.Acquire(context.Background(), 1)
 			if o.client == client {
+				o.setAuthState("idle")
 				o.client = nil
 				o.tunDevice = nil
 				o.running = false
