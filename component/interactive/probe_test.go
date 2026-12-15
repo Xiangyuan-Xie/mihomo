@@ -2,12 +2,15 @@ package interactive
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
 type testLogin struct {
+	err           error
 	starts, stops int
 	start         chan struct{}
 }
@@ -22,7 +25,35 @@ func (n *testLogin) PrepareTest(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return nil
+	return n.err
+}
+
+func TestPreparationFailureResponse(t *testing.T) {
+	prev := Selected
+	defer func() { Selected = prev }()
+	b := &Broker{events: make(chan Challenge, 2)}
+	n := &testLogin{}
+	Selected = func() map[string]Selection { return map[string]Selection{"A": {Login: n}} }
+	for _, tc := range []struct {
+		err  error
+		want preparation
+	}{
+		{ErrAuthentication, preparation{Result: "failed", Reason: "authentication"}},
+		{errors.Join(ErrDialog, context.DeadlineExceeded), preparation{Result: "failed", Reason: "deadline", Dialog: true}},
+		{errors.New("sensitive transport detail"), preparation{Result: "failed", Reason: "connection"}},
+		{errors.Join(ErrTunnel, context.DeadlineExceeded), preparation{Result: "failed", Reason: "tunnel"}},
+		{context.Canceled, preparation{Result: "cancelled"}},
+		{nil, preparation{Result: "ready"}},
+	} {
+		n.err = tc.err
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/auth/prepare-test", strings.NewReader(`{"node":"vpn","group":"A"}`))
+		b.prepareTest(w, r)
+		want, _ := json.Marshal(tc.want)
+		if strings.TrimSpace(w.Body.String()) != string(want) {
+			t.Fatalf("unexpected response for %s", tc.want.Reason)
+		}
+	}
 }
 func TestManualProbe(t *testing.T) {
 	prev := Selected
