@@ -24,31 +24,31 @@ type Response struct {
 }
 
 type Challenge struct {
-	SessionID string   `json:"sessionId,omitempty"`
-	Kind      string   `json:"kind,omitempty"`
-	Username  string   `json:"username,omitempty"`
-	Choices   []string `json:"choices,omitempty"`
-	URL       string   `json:"url,omitempty"`
-	ID        string   `json:"id"`
-	Protocol  string   `json:"protocol"`
-	Method    string   `json:"method"`
-	Node      string   `json:"node"`
-	Server    string   `json:"server"`
-	Prompt    string   `json:"prompt"`
-	Expires   int64    `json:"expires"`
-	State     string   `json:"state"`
-	Reason    string   `json:"reason,omitempty"`
+	// An input-only deadline must not freeze a renewable protocol deadline.
+	InputDeadline time.Time `json:"-"`
+	SessionID     string    `json:"sessionId,omitempty"`
+	Kind          string    `json:"kind,omitempty"`
+	Username      string    `json:"username,omitempty"`
+	Choices       []string  `json:"choices,omitempty"`
+	URL           string    `json:"url,omitempty"`
+	ID            string    `json:"id"`
+	Protocol      string    `json:"protocol"`
+	Method        string    `json:"method"`
+	Node          string    `json:"node"`
+	Server        string    `json:"server"`
+	Prompt        string    `json:"prompt"`
+	Expires       int64     `json:"expires"`
+	State         string    `json:"state"`
+	Reason        string    `json:"reason,omitempty"`
 }
 
 type Session struct {
-	b                *Broker
-	info             Challenge
-	deadline         time.Time
-	timer            *time.Timer
-	responseDeadline time.Time
-	timeoutReason    string
-	answer           chan Response
-	cancel           context.CancelFunc
+	b        *Broker
+	info     Challenge
+	deadline time.Time
+	timer    *time.Timer
+	answer   chan Response
+	cancel   context.CancelFunc
 }
 
 type Broker struct {
@@ -121,6 +121,9 @@ func (b *Broker) open(ctx context.Context, c Challenge, cancel context.CancelFun
 		deadline = d
 	}
 	until := deadline
+	if !c.InputDeadline.IsZero() && c.InputDeadline.Before(until) {
+		until = c.InputDeadline
+	}
 	if input := time.Now().Add(120 * time.Second); c.Kind != "text" && input.Before(until) {
 		until = input
 	}
@@ -174,10 +177,9 @@ func (s *Session) WaitResponse(ctx context.Context) (Response, error) {
 // expireResponseLocked checks the clock as well as the timer: a delayed
 // callback must not let an expired response start another stage.
 func (s *Session) expireResponseLocked() bool {
-	if s.b.active[s.info.ID] != s || s.responseDeadline.IsZero() || time.Now().Before(s.responseDeadline) {
+	if s.b.active[s.info.ID] != s || s.info.State != "submitted" || time.Now().Before(s.deadline) {
 		return false
 	}
-	s.info.Reason = s.timeoutReason
 	s.b.finishLocked(s, "expired")
 	s.cancel()
 	return true
@@ -212,7 +214,7 @@ func (b *Broker) finishLocked(s *Session, state string) {
 	pending := s.info.State == "pending"
 	if state == "expired" && s.info.Reason == "" {
 		s.info.Reason = "deadline"
-		if pending && s.info.Expires < s.deadline.UnixMilli() {
+		if pending && s.info.Expires < s.deadline.UnixMilli() && (s.info.InputDeadline.IsZero() || s.info.Expires < s.info.InputDeadline.UnixMilli()) {
 			s.info.Reason = "input"
 		}
 	}
@@ -261,13 +263,9 @@ func (b *Broker) respond(id string, answer Response) bool {
 	}
 	s.timer.Stop()
 	s.info.State = "submitted"
-	s.responseDeadline = time.Now().Add(30 * time.Second)
-	s.timeoutReason = "response"
-	if !s.deadline.After(s.responseDeadline) {
-		s.responseDeadline = s.deadline
-		s.timeoutReason = "deadline"
-	}
-	s.timer = time.AfterFunc(time.Until(s.responseDeadline), func() {
+	// Once submitted, only the overall deadline and the live transport can
+	// time out the exchange. Do not restart the login budget at each step.
+	s.timer = time.AfterFunc(time.Until(s.deadline), func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		s.expireResponseLocked()

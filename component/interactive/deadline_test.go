@@ -21,7 +21,9 @@ func TestInteractiveDeadlines(t *testing.T) {
 		{"late OTP", "text", 300 * time.Second, 135 * time.Second, 29 * time.Second, ""},
 		{"last moment", "credentials", 300 * time.Second, 120*time.Second - 100*time.Millisecond, 29 * time.Second, ""},
 		{"input expired", "credentials", 300 * time.Second, 121 * time.Second, 0, "input"},
-		{"no reply", "text", 300 * time.Second, time.Second, 31 * time.Second, "response"},
+		{"delayed OTP", "text", 300 * time.Second, time.Second, 45 * time.Second, ""},
+		{"slow confirmation", "text", 300 * time.Second, time.Second, 120 * time.Second, ""},
+		{"no reply", "text", 300 * time.Second, time.Second, 301 * time.Second, "deadline"},
 		{"server limit", "text", 20 * time.Second, 18 * time.Second, 3 * time.Second, "deadline"},
 		{"overall", "text", 300 * time.Second, 301 * time.Second, 0, "deadline"},
 	} {
@@ -88,8 +90,8 @@ func TestNextStageRetiresResponseTimer(t *testing.T) {
 		if _, err = s.WaitResponse(ctx); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(29 * time.Second)
-		otp, err := s.Next(ctx, Challenge{Kind: "text"})
+		time.Sleep(45 * time.Second)
+		otp, err := s.Next(ctx, Challenge{Kind: "text", InputDeadline: time.Now().Add(140 * time.Second)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +99,11 @@ func TestNextStageRetiresResponseTimer(t *testing.T) {
 		synctest.Wait()
 		if ctx.Err() != nil || !b.respond(otp.info.ID, Response{Response: "fixture"}) {
 			t.Fatal("old timer interrupted OTP")
+		}
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("retired OTP input deadline interrupted confirmation")
 		}
 		otp.Finish(nil)
 	})

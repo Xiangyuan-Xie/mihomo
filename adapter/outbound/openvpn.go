@@ -409,14 +409,23 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (ipStac
 			return interactive.Response{}, contextutils.ErrTestRequiresLogin
 		}
 		c.Protocol, c.Node, c.Server = "openvpn", o.Name(), o.config.RemoteAddress()
+		// AUTH_PENDING can be revised after the answer. The control channel
+		// owns that deadline; the broker must retain the overall budget.
+		c.InputDeadline, _ = ctx.Deadline()
 		var next *interactive.Session
 		var err error
 		if session == nil {
-			next, err = interactive.Default.Open(ctx, c, cancel)
+			next, err = interactive.Default.Open(handshakeCtx, c, cancel)
 		} else {
-			next, err = session.Next(ctx, c)
+			next, err = session.Next(handshakeCtx, c)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return interactive.Response{}, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return interactive.Response{}, err
+			}
 			return interactive.Response{}, ovpn.ErrChallengeUnavailable
 		}
 		session = next
