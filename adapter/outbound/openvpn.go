@@ -441,26 +441,23 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (ipStac
 	}
 	log.Debugln("[OpenVPN] starting handshake")
 	client, push, err := ovpn.DialWithCredentials(handshakeCtx, o.config, o.Name(), prompt, credentials, o.openPacketIO)
-	// PUSH_REPLY ends authentication. Local stack setup has its own status.
+	// Only a completed handshake approves the dialog. Never turn a later
+	// local stack failure into a credential rejection.
+	if ovpn.IsAuthenticationRejected(err) {
+		err = fmt.Errorf("%w: %w", interactive.ErrAuthentication, err)
+	} else if handshakeCtx.Err() != nil {
+		err = handshakeCtx.Err()
+	}
 	if session != nil {
-		session.Finish(err)
-		if session.Cancelled() {
-			if client != nil {
-				_ = client.Close()
-			}
-			o.retryAfter = time.Now().Add(30 * time.Second)
-			return nil, nil, context.Canceled
-		}
-		if errors.Is(err, context.Canceled) && handshakeCtx.Err() == context.Canceled {
-			// The broker expired an accepted response and interrupted the dial.
-			err = context.DeadlineExceeded
-		}
-		if err == nil && handshakeCtx.Err() != nil {
-			_ = client.Close()
-			return nil, nil, handshakeCtx.Err()
+		err = session.Finish(err)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			err = fmt.Errorf("%w: %w", interactive.ErrDialog, err)
 		}
 	}
 	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
 		// The original dialer may have timed out before the shared
 		// handshake ended. Report the class only, never the raw error.
 		reason := "connection or protocol"
@@ -490,17 +487,17 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context, manual bool) (ipStac
 	tunDevice, err := newIPStack(o.option.IPStack, push.Prefixes, uint32(mtu))
 	if err != nil {
 		_ = client.Close()
-		return nil, nil, fmt.Errorf("create OpenVPN stack device: %w", err)
+		return nil, nil, fmt.Errorf("%w: create OpenVPN stack device: %w", interactive.ErrTunnel, err)
 	}
 	if err := tunDevice.Start(); err != nil {
 		_ = client.Close()
 		_ = tunDevice.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", interactive.ErrTunnel, err)
 	}
 	if err := handshakeCtx.Err(); err != nil {
 		_ = client.Close()
 		_ = tunDevice.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", interactive.ErrTunnel, err)
 	}
 	o.client = client
 	o.tunDevice = tunDevice

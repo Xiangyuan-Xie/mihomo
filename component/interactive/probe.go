@@ -8,6 +8,31 @@ import (
 	"time"
 )
 
+var (
+	ErrAuthentication = errors.New("authentication rejected")
+	ErrTunnel         = errors.New("tunnel initialization failed")
+	ErrDialog         = errors.New("reported in authentication dialog")
+)
+
+type preparation struct {
+	Result string `json:"result"`
+	Reason string `json:"reason,omitempty"`
+	Dialog bool   `json:"dialog,omitempty"`
+}
+
+func failedPreparation(err error) preparation {
+	p := preparation{Result: "failed", Reason: "connection", Dialog: errors.Is(err, ErrDialog)}
+	switch {
+	case errors.Is(err, ErrTunnel):
+		p.Reason = "tunnel"
+	case isDeadline(err):
+		p.Reason = "deadline"
+	case errors.Is(err, ErrAuthentication):
+		p.Reason = "authentication"
+	}
+	return p
+}
+
 type Login interface {
 	Logout()
 	PrepareTest(context.Context) error
@@ -27,7 +52,7 @@ var Selected func() map[string]Selection
 type probe struct {
 	cancel context.CancelFunc
 	done   chan struct{}
-	result string
+	result preparation
 }
 
 func (b *Broker) prepareTest(w http.ResponseWriter, r *http.Request) {
@@ -38,24 +63,24 @@ func (b *Broker) prepareTest(w http.ResponseWriter, r *http.Request) {
 	}
 	result := b.prepare(r.Context(), cmd.Group, cmd.Node, cmd.Provider)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"result": result})
+	_ = json.NewEncoder(w).Encode(result)
 }
 
-func (b *Broker) prepare(ctx context.Context, group, node, provider string) string {
+func (b *Broker) prepare(ctx context.Context, group, node, provider string) preparation {
 	b.testsMu.Lock()
 	if ctx.Err() != nil {
 		b.testsMu.Unlock()
-		return "cancelled"
+		return preparation{Result: "cancelled"}
 	}
 	if !b.Ready() || Selected == nil {
 		b.testsMu.Unlock()
-		return "skipped"
+		return preparation{Result: "skipped"}
 	}
 	target := Selected()[group]
 	login := target.Login
 	if login == nil || login.Name() != node || provider != target.Provider {
 		b.testsMu.Unlock()
-		return "skipped"
+		return preparation{Result: "skipped"}
 	}
 	if b.tests == nil {
 		b.tests = make(map[Login]*probe)
@@ -67,7 +92,7 @@ func (b *Broker) prepare(ctx context.Context, group, node, provider string) stri
 			b.testsMu.Unlock()
 			select {
 			case <-ctx.Done():
-				return "cancelled"
+				return preparation{Result: "cancelled"}
 			case <-old.done:
 				return old.result
 			}
@@ -84,13 +109,15 @@ func (b *Broker) prepare(ctx context.Context, group, node, provider string) stri
 	defer close(p.done)
 	switch {
 	case b.tests[login] != p || errors.Is(run.Err(), context.Canceled) || errors.Is(err, context.Canceled):
-		p.result = "cancelled"
-	case err != nil || run.Err() != nil:
-		p.result = "failed"
+		p.result.Result = "cancelled"
+	case err != nil:
+		p.result = failedPreparation(err)
+	case run.Err() != nil:
+		p.result = failedPreparation(run.Err())
 	default:
-		p.result = "ready"
+		p.result.Result = "ready"
 	}
-	if b.tests[login] == p && (p.result != "ready" || !login.NeedsInteraction()) {
+	if b.tests[login] == p && (p.result.Result != "ready" || !login.NeedsInteraction()) {
 		delete(b.tests, login)
 	}
 	return p.result

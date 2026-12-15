@@ -185,24 +185,40 @@ func (s *Session) expireResponseLocked() bool {
 	return true
 }
 
+func isDeadline(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+}
+
 // Finish reports the actual protocol result, not just receipt of input.
-func (s *Session) Finish(err error) { s.b.end(s, err) }
-func (b *Broker) end(s *Session, err error) {
+func (s *Session) Finish(err error) error {
+	return s.b.end(s, err)
+}
+
+func (b *Broker) end(s *Session, err error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if s.expireResponseLocked() {
-		return
+	if b.active[s.info.ID] == s && !s.expireResponseLocked() {
+		state := "approved"
+		switch {
+		case isDeadline(err):
+			state = "expired"
+		case errors.Is(err, context.Canceled):
+			state = "cancelled"
+		case err != nil:
+			state = "rejected"
+			s.info.Reason = failedPreparation(err).Reason
+		}
+		b.finishLocked(s, state)
 	}
-	state := "approved"
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		state = "expired"
-	case errors.Is(err, context.Canceled):
-		state = "cancelled"
-	case err != nil:
-		state = "rejected"
+	// A cancellation/expiry may already have ended this request while
+	// the transport was returning its result.
+	switch s.info.State {
+	case "expired":
+		return context.DeadlineExceeded
+	case "cancelled":
+		return context.Canceled
 	}
-	b.finishLocked(s, state)
+	return err
 }
 
 func (b *Broker) finishLocked(s *Session, state string) {
@@ -291,12 +307,6 @@ func (b *Broker) cancelLocked(node string) {
 			s.cancel()
 		}
 	}
-}
-
-func (s *Session) Cancelled() bool {
-	s.b.mu.Lock()
-	defer s.b.mu.Unlock()
-	return s.info.State == "cancelled"
 }
 
 // Cancel invalidates affected logins on provider replacement or config reload.

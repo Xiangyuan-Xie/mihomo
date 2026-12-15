@@ -16,7 +16,9 @@ lower-case hex encoding of the full raw key. Use a fresh key on restart.
   Empty ID indicates readiness or heartbeat.
 * POST /auth/prepare-test: send group, node and optional provider only on a
   manual test of the selected node. Run the delay test after a ready result.
-  Other results are skipped, cancelled and failed.
+  Other results are skipped, cancelled and failed. Failures may include
+  reason (authentication, deadline, connection or tunnel) and dialog=true
+  if the challenge UI already received the failure.
 * GET /auth/challenges: JSON snapshot after subscribing. Merge by ID.
 * POST /auth/challenges/{id}/response: JSON object with string field response
   and a username for credentials only.
@@ -30,6 +32,11 @@ approval. Only approved indicates completed authentication; cancelled,
 expired and rejected are terminal. Mutations return 204 once, 409 on
 stale/repeated input. The session owner disconnecting invalidates outstanding
 challenges. No verified handler means explicit failure for required input.
+
+Submitting credentials or text stops the input timer. The live protocol
+deadline and overall handshake limit still apply. Approval ends authentication,
+not local tunnel setup or the delay test. Do not record a failed delay for a
+preparation error or cancellation.
 
 Test with go test -race ./component/interactive ./transport/openvpn.
 No network account or persistent certificates are required.

@@ -18,6 +18,9 @@ var (
 	errChallengeInterrupted = errors.New("openvpn verification interrupted")
 )
 
+// IsAuthenticationRejected excludes transport interruptions after a challenge.
+func IsAuthenticationRejected(err error) bool { return errors.Is(err, errAuthFailed) }
+
 // IsAuthenticationError distinguishes an unsuccessful login from a dial error.
 func IsAuthenticationError(err error) bool {
 	return errors.Is(err, errAuthFailed) || errors.Is(err, ErrChallengeCanceled) ||

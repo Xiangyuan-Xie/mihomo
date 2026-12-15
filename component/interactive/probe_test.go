@@ -43,7 +43,7 @@ func TestManualProbe(t *testing.T) {
 		t.Fatal("untrusted probe")
 	}
 	ctx := context.Background()
-	if b.prepare(ctx, "X", "vpn", "src") != "skipped" || b.prepare(ctx, "A", "vpn", "other") != "skipped" || n.starts != 0 {
+	if b.prepare(ctx, "X", "vpn", "src").Result != "skipped" || b.prepare(ctx, "A", "vpn", "other").Result != "skipped" || n.starts != 0 {
 		t.Fatal("selection bypass")
 	}
 	if call("secret") != 200 || n.starts != 1 {
@@ -62,7 +62,7 @@ func TestManualProbe(t *testing.T) {
 	paths["A"] = group
 	n.start = make(chan struct{})
 	done := make(chan string, 1)
-	go func() { done <- b.prepare(ctx, "A", "vpn", "src") }()
+	go func() { done <- b.prepare(ctx, "A", "vpn", "src").Result }()
 	<-n.start
 	second := make(chan string, 1)
 	entered := make(chan struct{})
@@ -74,7 +74,7 @@ func TestManualProbe(t *testing.T) {
 		}
 		return paths
 	}
-	go func() { second <- b.prepare(ctx, "A", "vpn", "src") }()
+	go func() { second <- b.prepare(ctx, "A", "vpn", "src").Result }()
 	<-entered
 	b.testsMu.Lock()
 	delete(paths, "A")
